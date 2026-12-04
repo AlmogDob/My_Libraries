@@ -47,7 +47,7 @@ void print_float_ada(ada_float_array ada, char *name)
 
 int main()
 {
-    ada_int_array a;
+    ada_int_array a = {0};
 
     ada_init_array(int, a);
 
@@ -62,7 +62,7 @@ int main()
     ADA_INT_PRINT(a);
     
 
-    ada_float_array b;
+    ada_float_array b = {0};
 
     ada_init_array(float, b);
 
