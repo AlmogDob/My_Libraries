@@ -34,13 +34,21 @@ struct Ala_Symmetric_Spectrum_Info {
  */
 enum Ala_Upper_Triangulate_Flag{
     /**
-     * Normalize pivot rows so the diagonal pivot becomes 1.
+     * Normalize each pivot row so its leading pivot becomes 1.
+     * A pivot need not lie on the main diagonal.
      */
     ALA_UPPER_TRIANGULATE_ONES_ON_DIAG = 1 << 0,
     /**
      * Enable row swapping / pivot search.
      */
     ALA_UPPER_TRIANGULATE_ROW_SWAPPING = 1 << 1,
+};
+
+enum Ala_Reduce_Flag{
+    /**
+     * Enable row swapping / pivot search.
+     */
+    ALA_REDUCE_RAW_SWAP = 1 << 0,
 };
 
 #ifndef ALA_DEF
@@ -103,7 +111,7 @@ ALA_DEF void                                ala_project_out_columns(struct Aml_M
 ALA_DEF void                                ala_QR_decomposition_householder(struct Aml_Mat2d Q, struct Aml_Mat2d R, struct Aml_Mat2d src);
 ALA_DEF void                                ala_QR_decomposition_householder_fast(struct Aml_Mat2d Q, struct Aml_Mat2d R, struct Aml_Mat2d src);
 
-ALA_DEF size_t                              ala_reduce(struct Aml_Mat2d m);
+ALA_DEF size_t                              ala_reduce(struct Aml_Mat2d m, enum Ala_Reduce_Flag flags, struct Aml_Mat2d *swizzle);
 
 ALA_DEF aml_real                            ala_schur_residual(struct Aml_Mat2d H0, struct Aml_Mat2d Q, struct Aml_Mat2d U);
 ALA_DEF void                                ala_solve_linear_sys_LUP_decomposition(struct Aml_Mat2d A, struct Aml_Mat2d x, struct Aml_Mat2d B);
@@ -128,7 +136,7 @@ ALA_DEF void                                ala_symmetric_tridiagonal_eig_QR_imp
 ALA_DEF void                                ala_symmetric_tridiagonal_QR(struct Aml_Mat2d Q, struct Aml_Mat2d R, struct Aml_Mat2d src);
 
 
-ALA_DEF aml_real                            ala_upper_triangulate(struct Aml_Mat2d m, enum Ala_Upper_Triangulate_Flag flags);
+ALA_DEF aml_real                            ala_upper_triangulate(struct Aml_Mat2d m, enum Ala_Upper_Triangulate_Flag flags, struct Aml_Mat2d *swizzle);
 
 #endif // ALMOG_LINEAR_ALGEBRA_H_
 
@@ -140,8 +148,8 @@ ALA_DEF aml_real                            ala_upper_triangulate(struct Aml_Mat
  * @brief Apply a Givens rotation from the left to two adjacent rows.
  *
  * Rows `i` and `i+1` are rotated over the column range `[js, je]` using
- *:
- * `[[c, s], [-s, c]]`.
+ * 
+ * `G = [[c, s], [-s, c]]`, applied from the left.
  *
  * @param A Matrix modified in place.
  * @param i First row of the rotated pair.
@@ -172,8 +180,11 @@ ALA_DEF void ala_apply_givens_2x2_left(struct Aml_Mat2d A, size_t i, size_t js, 
 /**
  * @brief Apply a Givens rotation from the right to two adjacent columns.
  *
- * Columns `j` and `j+1` are rotated over the row range `[is, ie]` using the
- * same 2x2 rotation convention as ala_apply_givens_2x2_left().
+ * Columns `j` and `j+1` are rotated over the inclusive row range `[is, ie]`.
+ * For `G = [[c, s], [-s, c]]` as defined by
+ * ala_apply_givens_2x2_left(), this routine applies `A <- A G^T`.
+ * Using the same `c` and `s` in both helpers gives `A <- G A G^T`
+ * when their update ranges cover all affected entries.
  *
  * @param A Matrix modified in place.
  * @param j First column of the rotated pair.
@@ -385,7 +396,7 @@ ALA_DEF aml_real ala_det(struct Aml_Mat2d m)
 
     struct Aml_Mat2d temp_m = aml_mat2d_alloc(m.rows, m.cols);
     aml_copy(temp_m, m);
-    aml_real factor = ala_upper_triangulate(temp_m, ALA_UPPER_TRIANGULATE_ROW_SWAPPING);
+    aml_real factor = ala_upper_triangulate(temp_m, ALA_UPPER_TRIANGULATE_ROW_SWAPPING, NULL);
     aml_real diag_mul = 1; 
     for (size_t i = 0; i < temp_m.rows; i++) {
         diag_mul *= AML_MAT2D_AT(temp_m, i, i);
@@ -512,12 +523,13 @@ ALA_DEF bool ala_eig_check(struct Aml_Mat2d A, struct Aml_Mat2d eigenvalues, str
  * infinity norm at the end.
  *
  * Complexity
- * Approximately `O(AML_MAX_POWER_ITERATION * n^3)`.
+ * Approximately `O(AML_MAX_POWER_ITERATION * n^3)` without shift retries.
  *
  * @note Best for small educational problems or when only a few dominant
  * eigenpairs are needed and the assumptions roughly hold.
- * @warning The source comment states assumptions that the eigenvectors form an
- * orthonormal basis and that the largest eigenvalue is positive and unique.
+ * @warning The rank-one deflation assumes an orthonormal eigenbasis.
+ * Shift retries have no explicit limit. Reusing the same seed can also
+ * leave a zero starting vector after projection.
  */
 ALA_DEF void ala_eig_power_iteration(struct Aml_Mat2d A, struct Aml_Mat2d eigenvalues, struct Aml_Mat2d eigenvectors, struct Aml_Mat2d init_vector, bool norm_inf_vectors)
 {
@@ -604,14 +616,16 @@ ALA_DEF bool ala_eigenvalues_real_2x2(aml_real a, aml_real b, aml_real c, aml_re
  * @brief Compute Givens rotation parameters that zero the second entry.
  *
  * For inputs `(a11, a21)`, this returns `r = hypot(a11, a21)` and optionally
- * stores `c = a11/r`, `s = a21/r`, so that applying the corresponding rotation
- * from the left maps `[a11, a21]^T` to `[r, 0]^T`.
+ * stores `c = a11/r`, `s = a21/r` when `a21` is not considered zero.
+ * The corresponding left rotation maps `[a11, a21]^T` to `[r, 0]^T`.
+ * If `AML_IS_ZERO(a21)`, the routine returns `a11` and supplies the
+ * identity rotation instead.
  *
  * @param a11 Top entry.
  * @param a21 Bottom entry.
  * @param c Optional output cosine.
  * @param s Optional output sine.
- * @return The rotated top value `r`.
+ * @return The rotated top value, which may be negative in the identity case.
  *
  * Complexity
  * `O(1)`.
@@ -1305,7 +1319,7 @@ ALA_DEF void ala_invert(struct Aml_Mat2d des, struct Aml_Mat2d src)
     aml_set_identity(des);
     aml_copy_src_to_des_window(m, des, 0, src.cols, des.rows-1, 2 * des.cols-1);
     
-    ala_reduce(m);
+    ala_reduce(m, ALA_REDUCE_RAW_SWAP, NULL);
 
     aml_copy_src_window_to_des(des, m, 0, src.cols, des.rows-1, 2 * des.cols-1);
 
@@ -1313,10 +1327,11 @@ ALA_DEF void ala_invert(struct Aml_Mat2d des, struct Aml_Mat2d src)
 }
 
 /**
- * @brief Compute an LUP decomposition with row swaps when a pivot is zero.
+ * @brief Compute an LUP decomposition using partial pivoting.
  *
- * On return, `src` has been decomposed into permutation matrix `p`, unit-lower
- * triangular `l`, and upper triangular `u`.
+ * Compute factors satisfying `p * src ~= l * u`, where `p` is a permutation
+ * matrix, `l` is unit lower triangular, and `u` is upper trapezoidal.
+ * The input `src` is copied into `u` before elimination.
  *
  * @param src Input matrix.
  * @param l Output lower-triangular factor with unit diagonal.
@@ -1326,11 +1341,10 @@ ALA_DEF void ala_invert(struct Aml_Mat2d des, struct Aml_Mat2d src)
  * Complexity
  * `O(n^3)` for square matrices.
  *
- * @note This implementation only searches for a pivot row when the current
- * diagonal pivot is numerically zero; it is not full partial pivoting at every
- * step.
- * @note Best as a simple/reference LU decomposition. For difficult numerical
- * problems, always-on pivoting would be better.
+ * @note Each diagonal step searches the active column for the largest
+ * absolute pivot. Entries below the pivot at or below the matrix-scaled
+ * tolerance are set to zero without elimination.
+ * @warning The routine does not report singularity or numerical rank.
  */
 ALA_DEF void ala_LUP_decomposition_with_swap(struct Aml_Mat2d src, struct Aml_Mat2d l, struct Aml_Mat2d p, struct Aml_Mat2d u)
 {
@@ -1446,7 +1460,7 @@ ALA_DEF void ala_make_orthogonal_Gaussian_elimination(struct Aml_Mat2d des, stru
 
     AML_PRINT(temp);
 
-    ala_upper_triangulate(temp, ALA_UPPER_TRIANGULATE_ONES_ON_DIAG);
+    ala_upper_triangulate(temp, ALA_UPPER_TRIANGULATE_ONES_ON_DIAG, NULL);
 
     aml_copy_src_window_to_des(temp_des, temp, 0, ATA.cols, AT.rows-1, ATA.cols + AT.cols-1);
 
@@ -1605,8 +1619,8 @@ ALA_DEF bool ala_positive_definite_RTR_Cholesky_decomposition(struct Aml_Mat2d R
  * @param shift Spectral shift subtracted before iteration and added back to the
  * returned eigenvalue.
  * @param norm_inf_v If true, renormalize the output vector by the infinity norm.
- * @return `0` on apparent convergence, `1` if the iteration did not satisfy the
- * convergence test and appears to alternate.
+ * @return `1` if the final sign-insensitive vector change exceeds `AML_EPS`;
+ * otherwise `0`. This is not an eigenpair residual check.
  *
  * Complexity
  * `O(ALA_MAX_POWER_ITERATION * n^2)`.
@@ -1877,12 +1891,16 @@ ALA_DEF void ala_QR_decomposition_householder_fast(struct Aml_Mat2d Q, struct Am
  * @note Best for solving small dense systems, computing rank, or educational
  * row-reduction tasks.
  */
-ALA_DEF size_t ala_reduce(struct Aml_Mat2d m)
+ALA_DEF size_t ala_reduce(struct Aml_Mat2d m, enum Ala_Reduce_Flag flags, struct Aml_Mat2d *swizzle)
 {
     /* preforming Gauss–Jordan reduction to Reduced Row Echelon Form (RREF) */
     /* Gauss elimination: https://en.wikipedia.org/wiki/Gaussian_elimination */
 
-    ala_upper_triangulate(m, ALA_UPPER_TRIANGULATE_ONES_ON_DIAG | ALA_UPPER_TRIANGULATE_ROW_SWAPPING);
+    if (flags & ALA_REDUCE_RAW_SWAP) {
+        ala_upper_triangulate(m, ALA_UPPER_TRIANGULATE_ONES_ON_DIAG | ALA_UPPER_TRIANGULATE_ROW_SWAPPING, swizzle);
+    } else {
+        ala_upper_triangulate(m, ALA_UPPER_TRIANGULATE_ONES_ON_DIAG, swizzle);
+    }
 
     size_t rank = 0;
 
@@ -1940,10 +1958,11 @@ ALA_DEF aml_real ala_schur_residual(struct Aml_Mat2d H0, struct Aml_Mat2d Q, str
  */
 ALA_DEF void ala_solve_linear_sys_LUP_decomposition(struct Aml_Mat2d A, struct Aml_Mat2d x, struct Aml_Mat2d B)
 {
+    /* TODO: instead of calculating the inverse, do forwards and backwords substitution to Ly = PB and Ux = y*/
+    ALA_ASSERT(A.cols == A.rows);
     ALA_ASSERT(A.cols == x.rows);
-    ALA_ASSERT(1 == x.cols);
     ALA_ASSERT(A.rows == B.rows);
-    ALA_ASSERT(1 == B.cols);
+    ALA_ASSERT(x.cols == B.cols);
 
     struct Aml_Mat2d y     = aml_mat2d_alloc(x.rows, x.cols);
     struct Aml_Mat2d l     = aml_mat2d_alloc(A.rows, A.cols);
@@ -2039,12 +2058,15 @@ ALA_DEF void ala_SVD_full(struct Aml_Mat2d A, struct Aml_Mat2d U, struct Aml_Mat
  * Dominated by the eigensolver: roughly `O(k n^3)` or `O(k m^3)` depending on
  * which side is diagonalized.
  *
- * @note Despite the name, the implementation expects full-size `U`, `S`, and
- * `V` buffers and fills the leading meaningful columns/diagonal entries.
+ * @note For an `n x m` input, the implementation requires `n x n` storage for
+ * `U`, `n x m` for `S`, and `m x m` for `V`. It does not complete either
+ * singular-vector basis; unfilled columns are zero before any transpose.
  * @note Best for small to medium matrices when a simple SVD construction is
  * acceptable.
- * @warning Since this relies on repeated power iteration, accuracy and ordering
- * depend on the spectral structure and initialization.
+ * @warning The eigenpairs are not explicitly sorted. The vector construction
+ * assumes that all retained positive singular values precede any zeros.
+ * Forming a Gram matrix also squares the condition number for full-rank
+ * inputs, making small singular values harder to resolve.
  */
 ALA_DEF void ala_SVD_thin(struct Aml_Mat2d A, struct Aml_Mat2d U, struct Aml_Mat2d S, struct Aml_Mat2d V, struct Aml_Mat2d init_vec_u, struct Aml_Mat2d init_vec_v, bool return_v_transpose)
 {
@@ -2256,7 +2278,7 @@ ALA_DEF void ala_symmetric_eig_QR_shift(struct Aml_Mat2d A, struct Aml_Mat2d eig
  * @note This is generally the preferred structure for symmetric eigensolvers:
  * dense-to-tridiagonal reduction first, then a specialized tridiagonal method.
  * @note In this implementation the tridiagonal solve is done by
- * ala_symmetric_tridiagonal_eig_QR_explicit_shift().
+ * ala_symmetric_tridiagonal_eig_QR_shift().
  */
 ALA_DEF void ala_symmetric_eig_QR_tridiagonalize(struct Aml_Mat2d A, struct Aml_Mat2d eigenvalues, struct Aml_Mat2d eigenvectors)
 {
@@ -2612,13 +2634,16 @@ ALA_DEF void ala_symmetric_tridiagonal_cleanup(struct Aml_Mat2d T, size_t first,
 /**
  * @brief Deflate converged trailing entries of a symmetric tridiagonal matrix.
  *
- * Small subdiagonal entries are compared against a relative threshold and set
- * to zero. The function returns the active unreduced block as `[first, last]`.
+ * Subdiagonal entries at or below a relative threshold are set to zero,
+ * along with their symmetric counterparts. The trailing scan also clears
+ * a coupling if the trailing diagonal magnitude is below `eps`, regardless
+ * of the coupling magnitude. The remaining active block is `[first, last]`.
  *
  * @param m Symmetric tridiagonal matrix modified in place.
  * @param first Optional output first active index.
  * @param last Optional output last active index.
- * @param eps Relative tolerance scale.
+ * @param eps Relative coupling tolerance and absolute trailing-diagonal
+ * cutoff.
  * @return `true` if the whole matrix has deflated to 1x1 blocks.
  *
  * Complexity
@@ -2904,11 +2929,10 @@ ALA_DEF void ala_symmetric_tridiagonal_eig_QR_shift(struct Aml_Mat2d A, struct A
  * tridiagonal QR eigensolvers because it preserves structure efficiently.
  * @note It is generally the more efficient and more sophisticated method than
  * the explicit shifted version.
- * @warning The implementation itself contains a comment noting convergence
- * problems on large matrices, so in this codebase the explicit shifted version
- * may currently give more trustworthy results for some cases. The problem is that for high precision,
- * the implicit method takes too long to converge. The bulge is too small.
- * For fast convergence you can relax the accuracy requirements by multiplying the epsilon.
+ * @warning This implementation can reach its iteration limit before fully
+ * diagonalizing the matrix. It logs a warning but returns no convergence
+ * status. Check the off-diagonal entries and the eigenpair residual before
+ * relying on the outputs.
  */
 ALA_DEF void ala_symmetric_tridiagonal_eig_QR_implicit_shift(struct Aml_Mat2d A, struct Aml_Mat2d eigenvalues, struct Aml_Mat2d eigenvectors)
 {
@@ -3075,25 +3099,39 @@ ALA_DEF void ala_symmetric_tridiagonal_QR(struct Aml_Mat2d Q, struct Aml_Mat2d R
  * - swap rows using partial pivot search,
  * - normalize pivot rows to put ones on the diagonal.
  *
- * It returns the cumulative determinant scaling introduced by row swaps and
- * optional row normalization.
+ * The return value is the product of the row-swap signs and, when pivot
+ * normalization is enabled, the original pivot values. In exact arithmetic,
+ * multiplying the output determinant by this factor recovers the input
+ * determinant for square matrices.
  *
  * @param m Matrix modified in place.
- * @param flags Bitwise OR of enum aml_upper_triangulate_flag values.
- * @return Factor by which the determinant must be corrected after elimination.
+ * @param flags Bitwise OR of Ala_Upper_Triangulate_Flag values.
+ * @param swizzle Optional `m.rows x 1` mapping from original row indices to
+ * their final positions.
+ * @return Factor such that `det(input) = factor * det(output)` for a square
+ * matrix in exact arithmetic.
  *
  * Complexity
  * `O(rows * cols * min(rows, cols))`, i.e. `O(n^3)` for square matrices.
  *
  * @note Best as a reusable elimination primitive for determinant, RREF, and
  * related routines.
- * @note With `AML_ROW_SWAPPING`, the routine uses partial pivoting by choosing
- * the largest absolute entry in the active column.
+ * @note With `ALA_UPPER_TRIANGULATE_ROW_SWAPPING`, the routine chooses the
+ * largest absolute entry in the active column and skips the column if that
+ * entry is numerically zero. Without that flag, a zero pivot triggers an
+ * assertion instead of a search.
  */
-ALA_DEF aml_real ala_upper_triangulate(struct Aml_Mat2d m, enum Ala_Upper_Triangulate_Flag flags)
+ALA_DEF aml_real ala_upper_triangulate(struct Aml_Mat2d m, enum Ala_Upper_Triangulate_Flag flags, struct Aml_Mat2d *swizzle)
 {
     /* preforming Gauss elimination: https://en.wikipedia.org/wiki/Gaussian_elimination */
     /* returns the factor multiplying the determinant */
+
+    if (swizzle) {
+        AML_ASSERT(swizzle->rows == m.rows && swizzle->cols == 1);
+        for (size_t i = 0; i < m.rows; ++i) {
+            AML_MAT2D_AT(*swizzle, i, 0) = (aml_real)i;
+        }
+    }
 
     aml_real factor_to_return = 1;
 
@@ -3115,6 +3153,16 @@ ALA_DEF aml_real ala_upper_triangulate(struct Aml_Mat2d m, enum Ala_Upper_Triang
             }
             if (piv != r) {
                 aml_rows_swap(m, piv, r);
+                if (swizzle) {
+                    for (size_t i = 0; i < m.rows; ++i) {
+                        aml_real *row = &AML_MAT2D_AT(*swizzle, i, 0);
+                        if (*row == (aml_real)piv) {
+                            *row = (aml_real)r;
+                        } else if (*row == (aml_real)r) {
+                            *row = (aml_real)piv;
+                        }
+                    }
+                }
                 factor_to_return *= -(aml_real)1;
             }
         }

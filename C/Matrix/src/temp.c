@@ -9,9 +9,9 @@ int main(void)
     // struct Aml_Mat2d A = aml_mat2d_alloc(n, n);
     // struct Aml_Mat2d B = aml_mat2d_alloc(n, n);
     // struct Aml_Mat2d C = aml_mat2d_alloc(n, n);
-    AML_MAT2D_DECLARE_LOCAL(A, n, n);
-    AML_MAT2D_DECLARE_LOCAL(B, n, n);
-    AML_MAT2D_DECLARE_LOCAL(C, n, n);
+    aml_mat2d_alloc_local(A, n, n);
+    aml_mat2d_alloc_local(B, n, n);
+    aml_mat2d_alloc_local(C, n, n);
 
     aml_fill(A, 1);
     aml_fill(B, 1);

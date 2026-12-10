@@ -2,9 +2,14 @@
  * @file 
  * @brief Basic dense 2D matrix utilities
  *
- * The library stores matrices in row-major order. A matrix view may use a
- * custom row stride, so functions should use AML_MAT2D_AT() instead of
- * assuming contiguous compact storage.
+ * Matrices use row-major storage. Row strides are measured in elements, not
+ * bytes. Use AML_MAT2D_AT() for logical element access unless a function
+ * explicitly documents that it reads a contiguous buffer.
+ *
+ * Matrix descriptors do not track ownership. Only pass owning heap matrices
+ * to the free and reallocation functions. Views, including column references,
+ * remain valid only while their backing storage remains valid.
+ * Preconditions enforced with AML_ASSERT may not be checked in release builds.
  */
 
 #ifndef ALMOG_MATRIX_LIBRARY_H_
@@ -176,20 +181,26 @@ struct Aml_Mat2d_uint32 {
 #define aml_dprintERROR(fmt, ...) \
     fprintf(stderr, "[Error] %s:%d:\n%*sIn function '%s':\n%*s" fmt "\n", __FILE__, __LINE__, 8, "", __func__, 8, "", __VA_ARGS__)
 
-#define AML_PRINT(m) aml_dprintINFO("%s", ""); printf("\33[A\33[2K\r"); aml_print(m, #m, 7)
-
 #define AML_MAT2D_AT(m, i, j) (m).elements[(AML_ASSERT((i) < (m).rows && (j) < (m).cols), (i) * (m).stride_r + (j))]
 #define AML_PI 3.14159265358979323846
 #define aml_min(a, b) ((a) < (b) ? (a) : (b))
 #define aml_max(a, b) ((a) > (b) ? (a) : (b))
 #define AML_IS_ZERO(x) (aml_fabs(x) < AML_EPS)
-#define AML_MINOR_AT(mm, i, j) AML_MAT2D_AT((mm).ref_mat, (mm).rows_list[i], (mm).cols_list[j])
 #define AML_UNUSED(x) (void)x
 
-#define AML_PRINT_UINT32(m) aml_print_uint32(m, #m, 0)
-#define AML_PRINT_AS_COL(m) aml_print_as_col(m, #m, 0)
-#define AML_MINOR_PRINT(mm) aml_minor_print(mm, #mm, 0)
-
+/**
+ * @brief Declare a matrix backed by an automatic array in the current block.
+ *
+ * The backing array is uninitialized. The descriptor and its storage cease
+ * to be valid when execution leaves the enclosing block. Do not free or
+ * reallocate this matrix or return a view into its storage.
+ *
+ * @param name Identifier for the matrix descriptor.
+ * @param rows_ Positive row count.
+ * @param cols_ Positive column count.
+ * @pre Use dimensions without side effects; the macro evaluates them more
+ * than once. Nonconstant dimensions require variable-length array support.
+ */
 #define aml_mat2d_alloc_local(name, rows_, cols_)   \
     aml_real name##_storage[(rows_) * (cols_)];     \
     struct Aml_Mat2d name = {                       \
@@ -199,6 +210,19 @@ struct Aml_Mat2d_uint32 {
         .elements = &((name##_storage)[0])          \
     }
 
+/**
+ * @brief Declare a matrix backed by a static array.
+ *
+ * The backing array is zero-initialized once and lasts for the entire
+ * program. At block scope, the matrix retains its contents between calls.
+ * At file scope, both declarations have internal linkage.
+ * Do not free or reallocate this matrix.
+ *
+ * @param name Identifier for the matrix descriptor.
+ * @param rows_ Positive integer constant expression for the row count.
+ * @param cols_ Positive integer constant expression for the column count.
+ * @pre The product of the dimensions must be a valid array bound.
+ */
 #define aml_mat2d_alloc_static(name, rows_, cols_)  \
 static aml_real name##_storage[(rows_) * (cols_)];  \
 static struct Aml_Mat2d name = {                    \
@@ -280,8 +304,11 @@ AML_DEF size_t                  aml_offset2d_uint32(struct Aml_Mat2d_uint32 m, s
 AML_DEF void                    aml_outer_product(struct Aml_Mat2d des, struct Aml_Mat2d v);
 
 AML_DEF void                    aml_print(struct Aml_Mat2d m, const char *name, size_t padding);
+                                #define AML_PRINT(m) aml_dprintINFO("%s", ""); printf("\33[A\33[2K\r"); aml_print(m, #m, 7)
 AML_DEF void                    aml_print_uint32(struct Aml_Mat2d_uint32 m, const char *name, size_t padding);
+                                #define AML_PRINT_UINT32(m) aml_print_uint32(m, #m, 0)
 AML_DEF void                    aml_print_as_col(struct Aml_Mat2d m, const char *name, size_t padding);
+                                #define AML_PRINT_AS_COL(m) aml_print_as_col(m, #m, 0)
 
 AML_DEF aml_real                aml_rand_aml_real(void);
 AML_DEF struct Aml_Mat2d        aml_realloc(struct Aml_Mat2d m, size_t rows, size_t cols);
@@ -291,7 +318,7 @@ AML_DEF bool                    aml_row_find_first_non_zero_value(struct Aml_Mat
 AML_DEF bool                    aml_row_is_all_the_same(struct Aml_Mat2d m, aml_real number, size_t r);
 AML_DEF void                    aml_rows_swap(struct Aml_Mat2d m, size_t r1, size_t r2);
 
-AML_DEF void                    aml_set_DCM_xyz(struct Aml_Mat2d DCM, float yaw_deg, float pitch_deg, float roll_deg);
+AML_DEF void                    aml_set_DCM_xyz(struct Aml_Mat2d DCM, float roll_deg, float pitch_deg, float yaw_deg);
 AML_DEF void                    aml_set_identity(struct Aml_Mat2d m);
 AML_DEF void                    aml_set_rand(struct Aml_Mat2d m, aml_real low, aml_real high);
 AML_DEF void                    aml_set_rand_lower_triangular(struct Aml_Mat2d m, aml_real low, aml_real high);
@@ -653,16 +680,17 @@ AML_DEF void aml_copy_row_from_src_to_des(struct Aml_Mat2d des, size_t des_row, 
 /**
  * @brief Copy the full @p src matrix into a window of @p des.
  *
- * The top-left corner in @p des is `(is, js)`. The parameters @p ie and @p je
- * are only used to assert that the destination window size matches the source
- * size.
+ * The window is `[is..ie] x [js..je]`, with both endpoints inclusive.
+ * The end indices are used only for shape checks, not to control the loops.
  *
  * @param des Destination matrix.
  * @param src Source matrix.
  * @param is Destination start row.
  * @param js Destination start column.
- * @param ie Destination end row, used for bounds/shape checks.
- * @param je Destination end column, used for bounds/shape checks.
+ * @param ie Inclusive destination end row.
+ * @param je Inclusive destination end column.
+ * @pre The entire window must fit in @p des and match the shape of @p src.
+ * @warning The copy does not buffer the source; partially overlapping storage is not supported.
  *
  * Complexity
  * `O(src.rows * src.cols)`.
@@ -699,6 +727,9 @@ AML_DEF void aml_copy_src_to_des_window(struct Aml_Mat2d des, struct Aml_Mat2d s
  * @param js Source start column.
  * @param ie Source end row.
  * @param je Source end column.
+ * @pre The entire window must fit in @p src and match the shape of @p des.
+ * @warning The copy does not buffer the source; partially overlapping
+ * storage is not supported.
  *
  * Complexity
  * `O(des.rows * des.cols)`.
@@ -731,6 +762,8 @@ AML_DEF void aml_copy_src_window_to_des(struct Aml_Mat2d des, struct Aml_Mat2d s
  * @param src Source matrix.
  * @param c Column index to reference.
  * @return A column view into @p src.
+ * @pre @p src must have at least one row, and @p c must be less than its
+ * column count.
  *
  * Complexity
  * `O(1)`.
@@ -778,8 +811,8 @@ void aml_cross(struct Aml_Mat2d dst, struct Aml_Mat2d v1, struct Aml_Mat2d v2)
  * @param a Left factor.
  * @param b Right factor.
  * @pre `a.cols == b.rows`, `dst.rows == a.rows`, `dst.cols == b.cols`.
- * @warning The implementation writes directly into @p dst, so aliasing @p dst
- * with @p a or @p b is unsafe.
+ * @warning The logical elements of @p dst must not overlap those of either
+ * input, even when their base pointers differ.
  *
  * Complexity
  * `O(a.rows * a.cols * b.cols)`.
@@ -965,13 +998,13 @@ AML_DEF void aml_fill(struct Aml_Mat2d m, aml_real x)
 }
 
 /**
- * @brief Fill a matrix with an arithmetic progression in storage order.
+ * @brief Fill logical entries using their backing-buffer offsets.
  *
  * Entry `(i,j)` receives `start + step * aml_offset2d(m, i, j)`.
  *
  * @param m Matrix modified in place.
  * @param start First value.
- * @param step Increment between consecutive stored elements.
+ * @param step Increment per unit of storage offset.
  *
  * Complexity
  * `O(rows * cols)`.
@@ -1564,10 +1597,12 @@ AML_DEF void aml_print_uint32(struct Aml_Mat2d_uint32 m, const char *name, size_
 }
 
 /**
- * @brief Print raw stored elements as a single column.
+ * @brief Print a compact matrix as a single column in row-major order.
  *
- * This prints `rows * cols` elements in linear storage order, not in 2D form.
+ * This reads `rows * cols` consecutive elements starting at `m.elements`.
+ * It does not use the row stride.
  *
+ * @pre @p m must use compact storage (`m.stride_r == m.cols`). *
  * @param m Matrix to print.
  * @param name Label shown before the values.
  * @param padding Left indentation width.
@@ -1603,10 +1638,12 @@ AML_DEF aml_real aml_rand_aml_real(void)
 /**
  * @brief Reallocate a matrix to a new size.
  *
- * The matrix remains row-major and compact after reallocation. Existing data
- * preservation follows the semantics of `realloc()`.
+ * The result uses compact row-major storage. Reallocation preserves the
+ * retained prefix of the linear buffer, not the original row and column
+ * positions. Changing the column count reinterprets that prefix.
+ * On success, use the returned descriptor and discard any old vi
  *
- * @param m Existing matrix.
+ * @param m Owning heap matrix allocated by this library.
  * @param rows New row count.
  * @param cols New column count.
  * @return Resized matrix view.
@@ -1731,15 +1768,19 @@ AML_DEF void aml_rows_swap(struct Aml_Mat2d m, size_t r1, size_t r2)
 }
 
 /**
- * @brief Build a 3x3 direction-cosine matrix from yaw, pitch, and roll.
+ * @brief Build a 3x3 direction-cosine matrix from roll, pitch, and yaw.
  *
  * The implementation computes:
  * `DCM = RotX(roll) * RotY(pitch) * RotZ(yaw)`.
+ * When multiplying a column vector, the Z factor acts first. The axis
+ * helpers use the transpose of the standard right-handed active rotation
+ * matrices for column vectors.
  *
  * @param DCM Output 3x3 matrix.
- * @param yaw_deg Rotation about Z in degrees.
- * @param pitch_deg Rotation about Y in degrees.
  * @param roll_deg Rotation about X in degrees.
+ * @param pitch_deg Rotation about Y in degrees.
+ * @param yaw_deg Rotation about Z in degrees.
+ * @pre @p DCM must have exactly three rows and three columns.
  *
  * Complexity
  * `O(1)`.
@@ -2094,7 +2135,7 @@ AML_DEF void aml_transpose(struct Aml_Mat2d des, struct Aml_Mat2d src)
  *
  * @param m Square matrix modified in place.
  *
- * par Complexity
+ * Complexity
  * `O(n^2)`.
  */
 AML_DEF void aml_transpose_inplace(struct Aml_Mat2d m)
