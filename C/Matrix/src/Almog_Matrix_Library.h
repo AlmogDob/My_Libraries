@@ -190,7 +190,7 @@ struct Aml_Mat2d_uint32 {
 #define AML_PRINT_AS_COL(m) aml_print_as_col(m, #m, 0)
 #define AML_MINOR_PRINT(mm) aml_minor_print(mm, #mm, 0)
 
-#define AML_MAT2D_DECLARE_LOCAL(name, rows_, cols_) \
+#define aml_mat2d_alloc_local(name, rows_, cols_)   \
     aml_real name##_storage[(rows_) * (cols_)];     \
     struct Aml_Mat2d name = {                       \
         .rows = (rows_),                            \
@@ -198,6 +198,15 @@ struct Aml_Mat2d_uint32 {
         .stride_r = (cols_),                        \
         .elements = &((name##_storage)[0])          \
     }
+
+#define aml_mat2d_alloc_static(name, rows_, cols_)  \
+static aml_real name##_storage[(rows_) * (cols_)];  \
+static struct Aml_Mat2d name = {                    \
+    .rows = (rows_),                                \
+    .cols = (cols_),                                \
+    .stride_r = (cols_),                            \
+    .elements = name##_storage,                     \
+}
 
 #ifndef AML_DEF
     #ifdef AML_DEF_STATIC
@@ -282,7 +291,7 @@ AML_DEF bool                    aml_row_find_first_non_zero_value(struct Aml_Mat
 AML_DEF bool                    aml_row_is_all_the_same(struct Aml_Mat2d m, aml_real number, size_t r);
 AML_DEF void                    aml_rows_swap(struct Aml_Mat2d m, size_t r1, size_t r2);
 
-AML_DEF void                    aml_set_DCM_zyx(struct Aml_Mat2d DCM, float yaw_deg, float pitch_deg, float roll_deg);
+AML_DEF void                    aml_set_DCM_xyz(struct Aml_Mat2d DCM, float yaw_deg, float pitch_deg, float roll_deg);
 AML_DEF void                    aml_set_identity(struct Aml_Mat2d m);
 AML_DEF void                    aml_set_rand(struct Aml_Mat2d m, aml_real low, aml_real high);
 AML_DEF void                    aml_set_rand_lower_triangular(struct Aml_Mat2d m, aml_real low, aml_real high);
